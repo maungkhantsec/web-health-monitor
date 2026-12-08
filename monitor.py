@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 Web Platform Health & Link Monitor
-Version 1: Basic HTTP check (status code, response time, redirects)
+Version 2: Added error handling for network and URL errors
 """
 
 import argparse
+import sys
 import requests
 
 
@@ -28,24 +29,40 @@ def parse_arguments():
 
 
 def check_url(url, timeout):
-    """Send an HTTP GET request and print basic results."""
-    # allow_redirects=True is the default; we keep it explicit for clarity
-    response = requests.get(url, timeout=timeout, allow_redirects=True)
+    """Send an HTTP GET request and print basic results.
+    Returns True on success, False on failure.
+    """
+    try:
+        response = requests.get(url, timeout=timeout, allow_redirects=True)
+    except requests.exceptions.Timeout:
+        print(f"ERROR: Request timed out after {timeout} seconds")
+        return False
+    except requests.exceptions.ConnectionError:
+        print("ERROR: Connection failed (DNS or network issue)")
+        return False
+    except requests.exceptions.MissingSchema:
+        print("ERROR: Invalid URL (missing http:// or https://)")
+        return False
+    except requests.exceptions.RequestException as e:
+        print(f"ERROR: Request failed: {e}")
+        return False
 
-    # response.elapsed is a timedelta; .total_seconds() converts it to float
+    # Success path: no exception was raised
     elapsed_seconds = response.elapsed.total_seconds()
-
     print(f"URL:            {url}")
     print(f"Status Code:    {response.status_code}")
     print(f"Response Time:  {elapsed_seconds:.3f} seconds")
     print(f"Final URL:      {response.url}")
     print(f"Redirects:      {len(response.history)}")
+    return True
 
 
 def main():
     """Entry point of the script."""
     args = parse_arguments()
-    check_url(args.url, args.timeout)
+    success = check_url(args.url, args.timeout)
+    # Exit code 0 = success, 1 = failure (useful for CI/CD)
+    sys.exit(0 if success else 1)
 
 
 if __name__ == "__main__":
