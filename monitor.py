@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Web Platform Health & Link Monitor
-Version 5: Added optional security header check (--check-headers)
+Version 6 (Part 1): Refactor check_single_url() to return result dicts
 """
 
 import argparse
@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 import requests
 
 
-# Security headers we inspect, with expected values for "good" config
 SECURITY_HEADERS = {
     "Strict-Transport-Security": "HSTS (force HTTPS)",
     "Content-Security-Policy": "CSP (mitigate XSS)",
@@ -25,18 +24,15 @@ SECURITY_HEADERS = {
 
 def parse_arguments():
     """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(
-        description="Web Platform Health & Link Monitor"
-    )
+    parser = argparse.ArgumentParser(description="Web Platform Health & Link Monitor")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--url", help="Single target URL to check")
     group.add_argument("--file", help="File containing URLs, one per line")
-    parser.add_argument("--timeout", type=int, default=10,
-                        help="Request timeout in seconds (default: 10)")
-    parser.add_argument("--check-cert", action="store_true",
-                        help="Also check TLS certificate")
-    parser.add_argument("--check-headers", action="store_true",
-                        help="Also check security headers")
+    parser.add_argument("--timeout", type=int, default=10, help="Request timeout in seconds")
+    parser.add_argument("--check-cert", action="store_true", help="Also check TLS certificate")
+    parser.add_argument("--check-headers", action="store_true", help="Also check security headers")
+    parser.add_argument("--report-json", help="Write JSON report to this file")
+    parser.add_argument("--report-md", help="Write Markdown report to this file")
     return parser.parse_args()
 
 
@@ -72,38 +68,25 @@ def get_certificate_info(hostname, port=443, timeout=10):
     }
 
 
-def print_certificate_info(url, timeout):
-    """Extract and print certificate info for the given URL's host."""
+def get_certificate_result(url, timeout):
+    """Return certificate info dict, or an error dict."""
     hostname = get_hostname(url)
     if not hostname:
-        print("  Certificate: SKIPPED (could not parse hostname)")
-        return
+        return {"error": "could not parse hostname"}
     try:
-        info = get_certificate_info(hostname, timeout=timeout)
+        return get_certificate_info(hostname, timeout=timeout)
     except ssl.SSLError as e:
-        print(f"  Certificate: ERROR (SSL) - {e}")
-        return
+        return {"error": f"SSL error: {e}"}
     except socket.timeout:
-        print(f"  Certificate: ERROR (timeout after {timeout}s)")
-        return
+        return {"error": f"timeout after {timeout}s"}
     except Exception as e:
-        print(f"  Certificate: ERROR - {type(e).__name__}: {e}")
-        return
-    print(f"  Certificate subject:  {info['subject_cn']}")
-    print(f"  Certificate issuer:   {info['issuer_cn']}")
-    print(f"  Certificate expires:  {info['not_after']}")
-    print(f"  Days until expiry:    {info['days_left']}")
-    if info['days_left'] < 0:
-        print("  WARNING: Certificate has EXPIRED")
-    elif info['days_left'] < 30:
-        print(f"  WARNING: Certificate expires in {info['days_left']} days")
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
 def evaluate_header(name, value):
     """Return (status, note) for a security header value."""
     if value is None:
         return ("MISSING", "")
-    # Simple heuristics for common weak values
     if name == "X-Frame-Options":
         if value.upper() in ("DENY", "SAMEORIGIN"):
             return ("PRESENT", "")
@@ -123,54 +106,93 @@ def evaluate_header(name, value):
     return ("PRESENT", "")
 
 
-def print_security_headers(response):
-    """Evaluate and print security headers from a requests response."""
-    print("  Security Headers:")
-    for header, description in SECURITY_HEADERS.items():
+def get_headers_result(response):
+    """Return dict of header_name -> {status, value, note}."""
+    result = {}
+    for header in SECURITY_HEADERS:
         value = response.headers.get(header)
         status, note = evaluate_header(header, value)
-        line = f"    {header}: {status}"
-        if note:
-            line += f" ({note})"
-        if status == "PRESENT" and value:
-            # Truncate long values (e.g., CSP) for readability
-            short = value if len(value) <= 80 else value[:77] + "..."
-            line += f" - {short}"
-        print(line)
+        result[header] = {"status": status, "value": value, "note": note}
+    return result
+
+
+def print_result(result):
+    """Print a single result dict to stdout."""
+    if not result["success"]:
+        print(f"ERROR: {result['error']}")
+        return
+    print(f"URL:            {result['url']}")
+    print(f"Status Code:    {result['status_code']}")
+    print(f"Response Time:  {result['response_time']:.3f} seconds")
+    print(f"Final URL:      {result['final_url']}")
+    print(f"Redirects:      {result['redirects']}")
+    if result.get("certificate"):
+        cert = result["certificate"]
+        if "error" in cert:
+            print(f"  Certificate: ERROR - {cert['error']}")
+        else:
+            print(f"  Certificate subject:  {cert['subject_cn']}")
+            print(f"  Certificate issuer:   {cert['issuer_cn']}")
+            print(f"  Certificate expires:  {cert['not_after']}")
+            print(f"  Days until expiry:    {cert['days_left']}")
+            if cert['days_left'] < 0:
+                print("  WARNING: Certificate has EXPIRED")
+            elif cert['days_left'] < 30:
+                print(f"  WARNING: Certificate expires in {cert['days_left']} days")
+    if result.get("headers"):
+        print("  Security Headers:")
+        for header, info in result["headers"].items():
+            line = f"    {header}: {info['status']}"
+            if info["note"]:
+                line += f" ({info['note']})"
+            if info["status"] == "PRESENT" and info["value"]:
+                short = info["value"] if len(info["value"]) <= 80 else info["value"][:77] + "..."
+                line += f" - {short}"
+            print(line)
 
 
 def check_single_url(url, timeout, check_cert=False, check_headers=False):
-    """Check one URL. Returns True on success, False on failure."""
+    """Check one URL. Returns a result dict."""
+    result = {
+        "url": url,
+        "success": False,
+        "status_code": None,
+        "response_time": None,
+        "final_url": None,
+        "redirects": None,
+        "error": None,
+        "certificate": None,
+        "headers": None,
+    }
     try:
         response = requests.get(url, timeout=timeout, allow_redirects=True)
     except requests.exceptions.Timeout:
-        print(f"ERROR: Request timed out after {timeout} seconds")
-        return False
+        result["error"] = f"Request timed out after {timeout} seconds"
+        return result
     except requests.exceptions.ConnectionError:
-        print("ERROR: Connection failed (DNS or network issue)")
-        return False
+        result["error"] = "Connection failed (DNS or network issue)"
+        return result
     except requests.exceptions.MissingSchema:
-        print("ERROR: Invalid URL (missing http:// or https://)")
-        return False
+        result["error"] = "Invalid URL (missing http:// or https://)"
+        return result
     except requests.exceptions.SSLError as e:
-        print(f"ERROR: SSL certificate error - {e}")
-        return False
+        result["error"] = f"SSL certificate error - {e}"
+        return result
     except requests.exceptions.RequestException as e:
-        print(f"ERROR: Request failed: {e}")
-        return False
+        result["error"] = f"Request failed: {e}"
+        return result
 
-    elapsed_seconds = response.elapsed.total_seconds()
-    print(f"URL:            {url}")
-    print(f"Status Code:    {response.status_code}")
-    print(f"Response Time:  {elapsed_seconds:.3f} seconds")
-    print(f"Final URL:      {response.url}")
-    print(f"Redirects:      {len(response.history)}")
+    result["success"] = True
+    result["status_code"] = response.status_code
+    result["response_time"] = response.elapsed.total_seconds()
+    result["final_url"] = response.url
+    result["redirects"] = len(response.history)
 
     if check_cert:
-        print_certificate_info(url, timeout)
+        result["certificate"] = get_certificate_result(url, timeout)
     if check_headers:
-        print_security_headers(response)
-    return True
+        result["headers"] = get_headers_result(response)
+    return result
 
 
 def load_urls_from_file(file_path):
@@ -191,38 +213,43 @@ def load_urls_from_file(file_path):
 
 
 def check_from_file(file_path, timeout, check_cert=False, check_headers=False):
-    """Check every URL in the file. Returns True if all succeeded."""
+    """Check every URL in the file. Returns list of result dicts."""
     urls = load_urls_from_file(file_path)
     if urls is None:
-        return False
+        return None
     if not urls:
         print(f"ERROR: No URLs found in {file_path}")
-        return False
+        return None
     print(f"Loaded {len(urls)} URL(s) from {file_path}\n")
-    success_count = 0
-    fail_count = 0
+    results = []
     for i, url in enumerate(urls, start=1):
         print(f"[{i}/{len(urls)}] Checking: {url}")
-        if check_single_url(url, timeout, check_cert=check_cert, check_headers=check_headers):
-            success_count += 1
-        else:
-            fail_count += 1
+        result = check_single_url(url, timeout, check_cert=check_cert, check_headers=check_headers)
+        results.append(result)
+        print_result(result)
         print()
+    success_count = sum(1 for r in results if r["success"])
+    fail_count = len(results) - success_count
     print(f"Summary: {success_count} succeeded, {fail_count} failed")
-    return fail_count == 0
+    return results
 
 
 def main():
     """Entry point of the script."""
     args = parse_arguments()
     if args.url:
-        success = check_single_url(args.url, args.timeout,
-                                   check_cert=args.check_cert,
-                                   check_headers=args.check_headers)
-    else:
-        success = check_from_file(args.file, args.timeout,
+        result = check_single_url(args.url, args.timeout,
                                   check_cert=args.check_cert,
                                   check_headers=args.check_headers)
+        print_result(result)
+        success = result["success"]
+    else:
+        results = check_from_file(args.file, args.timeout,
+                                  check_cert=args.check_cert,
+                                  check_headers=args.check_headers)
+        if results is None:
+            sys.exit(1)
+        success = all(r["success"] for r in results)
     sys.exit(0 if success else 1)
 
 
