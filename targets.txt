@@ -1,0 +1,9 @@
+# Production sites
+https://www.google.com
+https://www.youtube.com
+
+# Test sites
+https://example.com
+
+# Invalid URL for testing
+not-a-valid-url

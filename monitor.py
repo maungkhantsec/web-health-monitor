@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Web Platform Health & Link Monitor
-Version 2: Added error handling for network and URL errors
+Version 3: Added batch mode (--file) with summary reporting
 """
 
 import argparse
@@ -14,10 +14,15 @@ def parse_arguments():
     parser = argparse.ArgumentParser(
         description="Web Platform Health & Link Monitor"
     )
-    parser.add_argument(
+    # Exactly one of --url or --file must be provided
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
         "--url",
-        required=True,
-        help="Target URL to check (e.g., https://example.com)"
+        help="Single target URL to check (e.g., https://example.com)"
+    )
+    group.add_argument(
+        "--file",
+        help="File containing URLs, one per line (comments with # are skipped)"
     )
     parser.add_argument(
         "--timeout",
@@ -28,10 +33,8 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def check_url(url, timeout):
-    """Send an HTTP GET request and print basic results.
-    Returns True on success, False on failure.
-    """
+def check_single_url(url, timeout):
+    """Check one URL. Returns True on success, False on failure."""
     try:
         response = requests.get(url, timeout=timeout, allow_redirects=True)
     except requests.exceptions.Timeout:
@@ -47,7 +50,6 @@ def check_url(url, timeout):
         print(f"ERROR: Request failed: {e}")
         return False
 
-    # Success path: no exception was raised
     elapsed_seconds = response.elapsed.total_seconds()
     print(f"URL:            {url}")
     print(f"Status Code:    {response.status_code}")
@@ -57,11 +59,58 @@ def check_url(url, timeout):
     return True
 
 
+def load_urls_from_file(file_path):
+    """Read URLs from a file, skipping empty lines and # comments."""
+    try:
+        with open(file_path, "r") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        print(f"ERROR: File not found: {file_path}")
+        return None
+
+    urls = []
+    for line in lines:
+        url = line.strip()
+        if not url:
+            continue
+        if url.startswith("#"):
+            continue
+        urls.append(url)
+    return urls
+
+
+def check_from_file(file_path, timeout):
+    """Check every URL in the file. Returns True if all succeeded."""
+    urls = load_urls_from_file(file_path)
+    if urls is None:
+        return False
+    if not urls:
+        print(f"ERROR: No URLs found in {file_path}")
+        return False
+
+    print(f"Loaded {len(urls)} URL(s) from {file_path}\n")
+
+    success_count = 0
+    fail_count = 0
+    for i, url in enumerate(urls, start=1):
+        print(f"[{i}/{len(urls)}] Checking: {url}")
+        if check_single_url(url, timeout):
+            success_count += 1
+        else:
+            fail_count += 1
+        print()  # Blank line between results
+
+    print(f"Summary: {success_count} succeeded, {fail_count} failed")
+    return fail_count == 0
+
+
 def main():
     """Entry point of the script."""
     args = parse_arguments()
-    success = check_url(args.url, args.timeout)
-    # Exit code 0 = success, 1 = failure (useful for CI/CD)
+    if args.url:
+        success = check_single_url(args.url, args.timeout)
+    else:
+        success = check_from_file(args.file, args.timeout)
     sys.exit(0 if success else 1)
 
 
