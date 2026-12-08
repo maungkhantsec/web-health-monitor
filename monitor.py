@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Web Platform Health & Link Monitor
-Version 6: Added JSON and Markdown report output
+Version 7: Added keyword/content check (--expect)
 """
 
 import argparse
@@ -32,6 +32,7 @@ def parse_arguments():
     parser.add_argument("--timeout", type=int, default=10, help="Request timeout in seconds")
     parser.add_argument("--check-cert", action="store_true", help="Also check TLS certificate")
     parser.add_argument("--check-headers", action="store_true", help="Also check security headers")
+    parser.add_argument("--expect", help="Keyword that must appear in response body (case-insensitive)")
     parser.add_argument("--report-json", help="Write JSON report to this file")
     parser.add_argument("--report-md", help="Write Markdown report to this file")
     return parser.parse_args()
@@ -117,16 +118,27 @@ def get_headers_result(response):
     return result
 
 
+def check_keyword(body, keyword):
+    """Return True if keyword appears in body (case-insensitive)."""
+    return keyword.lower() in body.lower()
+
+
 def print_result(result):
     """Print a single result dict to stdout."""
     if not result["success"]:
         print(f"ERROR: {result['error']}")
+        if result.get("keyword_check"):
+            kc = result["keyword_check"]
+            print(f"  Keyword '{kc['expected']}' found: {kc['found']}")
         return
     print(f"URL:            {result['url']}")
     print(f"Status Code:    {result['status_code']}")
     print(f"Response Time:  {result['response_time']:.3f} seconds")
     print(f"Final URL:      {result['final_url']}")
     print(f"Redirects:      {result['redirects']}")
+    if result.get("keyword_check"):
+        kc = result["keyword_check"]
+        print(f"  Keyword '{kc['expected']}' found: {kc['found']}")
     if result.get("certificate"):
         cert = result["certificate"]
         if "error" in cert:
@@ -152,7 +164,7 @@ def print_result(result):
             print(line)
 
 
-def check_single_url(url, timeout, check_cert=False, check_headers=False):
+def check_single_url(url, timeout, check_cert=False, check_headers=False, expect=None):
     """Check one URL. Returns a result dict."""
     result = {
         "url": url,
@@ -162,6 +174,7 @@ def check_single_url(url, timeout, check_cert=False, check_headers=False):
         "final_url": None,
         "redirects": None,
         "error": None,
+        "keyword_check": None,
         "certificate": None,
         "headers": None,
     }
@@ -189,6 +202,13 @@ def check_single_url(url, timeout, check_cert=False, check_headers=False):
     result["final_url"] = response.url
     result["redirects"] = len(response.history)
 
+    if expect:
+        found = check_keyword(response.text, expect)
+        result["keyword_check"] = {"expected": expect, "found": found}
+        if not found:
+            result["success"] = False
+            result["error"] = f"Expected keyword not found: '{expect}'"
+
     if check_cert:
         result["certificate"] = get_certificate_result(url, timeout)
     if check_headers:
@@ -213,7 +233,7 @@ def load_urls_from_file(file_path):
     return urls
 
 
-def check_from_file(file_path, timeout, check_cert=False, check_headers=False):
+def check_from_file(file_path, timeout, check_cert=False, check_headers=False, expect=None):
     """Check every URL in the file. Returns list of result dicts."""
     urls = load_urls_from_file(file_path)
     if urls is None:
@@ -225,7 +245,7 @@ def check_from_file(file_path, timeout, check_cert=False, check_headers=False):
     results = []
     for i, url in enumerate(urls, start=1):
         print(f"[{i}/{len(urls)}] Checking: {url}")
-        result = check_single_url(url, timeout, check_cert=check_cert, check_headers=check_headers)
+        result = check_single_url(url, timeout, check_cert=check_cert, check_headers=check_headers, expect=expect)
         results.append(result)
         print_result(result)
         print()
@@ -243,7 +263,7 @@ def write_json_report(results, filepath):
 
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "tool_version": "0.6",
+        "tool_version": "0.7",
         "summary": {
             "total": total,
             "succeeded": succeeded,
@@ -268,7 +288,7 @@ def write_markdown_report(results, filepath):
     lines.append("# Web Platform Health Report")
     lines.append("")
     lines.append(f"Generated: {generated_at}")
-    lines.append("Tool version: 0.6")
+    lines.append("Tool version: 0.7")
     lines.append("")
     lines.append("## Summary")
     lines.append("")
@@ -285,6 +305,9 @@ def write_markdown_report(results, filepath):
             status = str(r["status_code"])
             time_s = f"{r['response_time']:.3f}"
             notes = f"{r['redirects']} redirect(s)"
+            if r.get("keyword_check"):
+                kc = r["keyword_check"]
+                notes += f"; keyword '{kc['expected']}' found"
         else:
             status = "FAIL"
             time_s = "-"
@@ -326,17 +349,18 @@ def main():
     if args.url:
         result = check_single_url(args.url, args.timeout,
                                   check_cert=args.check_cert,
-                                  check_headers=args.check_headers)
+                                  check_headers=args.check_headers,
+                                  expect=args.expect)
         print_result(result)
         results = [result]
     else:
         results = check_from_file(args.file, args.timeout,
                                   check_cert=args.check_cert,
-                                  check_headers=args.check_headers)
+                                  check_headers=args.check_headers,
+                                  expect=args.expect)
         if results is None:
             sys.exit(1)
 
-    # Write reports if requested
     if args.report_json:
         write_json_report(results, args.report_json)
     if args.report_md:
