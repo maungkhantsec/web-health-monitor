@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 Web Platform Health & Link Monitor
-Version 6 (Part 1): Refactor check_single_url() to return result dicts
+Version 6: Added JSON and Markdown report output
 """
 
 import argparse
 import sys
 import socket
 import ssl
+import json
 from datetime import datetime, timezone
 import requests
 
@@ -234,22 +235,114 @@ def check_from_file(file_path, timeout, check_cert=False, check_headers=False):
     return results
 
 
+def write_json_report(results, filepath):
+    """Write a JSON report to filepath."""
+    total = len(results)
+    succeeded = sum(1 for r in results if r["success"])
+    failed = total - succeeded
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "tool_version": "0.6",
+        "summary": {
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+        },
+        "results": results,
+    }
+
+    with open(filepath, "w") as f:
+        json.dump(report, f, indent=2)
+    print(f"JSON report written to {filepath}")
+
+
+def write_markdown_report(results, filepath):
+    """Write a Markdown report to filepath."""
+    total = len(results)
+    succeeded = sum(1 for r in results if r["success"])
+    failed = total - succeeded
+    generated_at = datetime.now(timezone.utc).isoformat()
+
+    lines = []
+    lines.append("# Web Platform Health Report")
+    lines.append("")
+    lines.append(f"Generated: {generated_at}")
+    lines.append("Tool version: 0.6")
+    lines.append("")
+    lines.append("## Summary")
+    lines.append("")
+    lines.append(f"- Total URLs: {total}")
+    lines.append(f"- Succeeded: {succeeded}")
+    lines.append(f"- Failed: {failed}")
+    lines.append("")
+    lines.append("## Results")
+    lines.append("")
+    lines.append("| # | URL | Status | Time (s) | Notes |")
+    lines.append("|---|-----|--------|----------|-------|")
+    for i, r in enumerate(results, start=1):
+        if r["success"]:
+            status = str(r["status_code"])
+            time_s = f"{r['response_time']:.3f}"
+            notes = f"{r['redirects']} redirect(s)"
+        else:
+            status = "FAIL"
+            time_s = "-"
+            notes = r["error"] or "unknown error"
+        lines.append(f"| {i} | {r['url']} | {status} | {time_s} | {notes} |")
+
+    # Optional: certificate and header details
+    detailed = [r for r in results if r.get("certificate") or r.get("headers")]
+    if detailed:
+        lines.append("")
+        lines.append("## Details")
+        for r in detailed:
+            lines.append("")
+            lines.append(f"### {r['url']}")
+            cert = r.get("certificate")
+            if cert:
+                if "error" in cert:
+                    lines.append(f"- Certificate: ERROR - {cert['error']}")
+                else:
+                    lines.append(f"- Certificate subject: {cert['subject_cn']}")
+                    lines.append(f"- Certificate issuer: {cert['issuer_cn']}")
+                    lines.append(f"- Certificate expires: {cert['not_after']}")
+                    lines.append(f"- Days until expiry: {cert['days_left']}")
+            headers = r.get("headers")
+            if headers:
+                lines.append("- Security headers:")
+                for name, info in headers.items():
+                    lines.append(f"  - {name}: {info['status']}")
+
+    with open(filepath, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"Markdown report written to {filepath}")
+
+
 def main():
     """Entry point of the script."""
     args = parse_arguments()
+
     if args.url:
         result = check_single_url(args.url, args.timeout,
                                   check_cert=args.check_cert,
                                   check_headers=args.check_headers)
         print_result(result)
-        success = result["success"]
+        results = [result]
     else:
         results = check_from_file(args.file, args.timeout,
                                   check_cert=args.check_cert,
                                   check_headers=args.check_headers)
         if results is None:
             sys.exit(1)
-        success = all(r["success"] for r in results)
+
+    # Write reports if requested
+    if args.report_json:
+        write_json_report(results, args.report_json)
+    if args.report_md:
+        write_markdown_report(results, args.report_md)
+
+    success = all(r["success"] for r in results)
     sys.exit(0 if success else 1)
 
 
